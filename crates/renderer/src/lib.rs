@@ -6,7 +6,7 @@ use std::num::NonZeroIsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use decoder::RgbaImage;
+use decoder::{ImageFit, RgbaImage};
 use raw_window_handle::{
     HasDisplayHandle, HasWindowHandle, RawDisplayHandle, RawWindowHandle, Win32WindowHandle,
     WindowsDisplayHandle,
@@ -195,8 +195,8 @@ impl StaticImageSurface {
     }
 
     /// Draw the still image once. Callers must not present again while idle.
-    pub fn present_static(&mut self, image: &RgbaImage) -> Result<(), String> {
-        let fitted = image.resized_to_cover(self.config.width, self.config.height)?;
+    pub fn present_static(&mut self, image: &RgbaImage, fit: ImageFit) -> Result<(), String> {
+        let fitted = image.fitted_for(fit, self.config.width, self.config.height)?;
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("wallpaper"),
             size: wgpu::Extent3d {
@@ -246,13 +246,7 @@ impl StaticImageSurface {
             ],
         });
 
-        let frame = match self.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(frame)
-            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => frame,
-            other => {
-                return Err(format!("get_current_texture failed: {other:?}"));
-            }
-        };
+        let frame = self.acquire_frame()?;
         let frame_view = frame
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -288,6 +282,25 @@ impl StaticImageSurface {
         // Keep the texture alive through the submit.
         let _ = texture;
         Ok(())
+    }
+
+    fn acquire_frame(&mut self) -> Result<wgpu::SurfaceTexture, String> {
+        match self.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(frame)
+            | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(frame),
+            first => {
+                // DWM / shell churn often leaves the swapchain outdated. Reconfigure
+                // once before forcing the shell to rebuild the HWND surface.
+                self.surface.configure(&self.device, &self.config);
+                match self.surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(frame)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(frame) => Ok(frame),
+                    second => Err(format!(
+                        "get_current_texture failed after reconfigure: first={first:?} second={second:?}"
+                    )),
+                }
+            }
+        }
     }
 }
 

@@ -1,5 +1,5 @@
-import type { AppState, LibraryItem, Monitor } from '@/types'
-import { assignmentFor, wallpaperLabel } from '@/types'
+import type { AppState, FitMode, LibraryItem, Monitor } from '@/types'
+import { assignmentFor, FIT_MODES, wallpaperLabel } from '@/types'
 import { cn } from '@/lib/utils'
 
 type Props = {
@@ -10,6 +10,7 @@ type Props = {
   busy: boolean
   onSelectMonitor: (id: string) => void
   onApply: () => void
+  onFitChange: (fit: FitMode) => void
 }
 
 function layoutBounds(monitors: Monitor[]) {
@@ -33,9 +34,13 @@ export function MonitorPicker({
   busy,
   onSelectMonitor,
   onApply,
+  onFitChange,
 }: Props) {
   const bounds = layoutBounds(state.monitors)
   const selectedLibrary = library.find((item) => item.id === selectedLibraryId)
+  const selectedAssignment = selectedMonitorId
+    ? assignmentFor(state, selectedMonitorId)
+    : undefined
   const canApply = Boolean(selectedMonitorId && selectedLibraryId) && !busy
 
   return (
@@ -47,14 +52,32 @@ export function MonitorPicker({
             Select a display, then apply the library image you chose.
           </p>
         </div>
-        <button
-          type="button"
-          disabled={!canApply}
-          onClick={onApply}
-          className="rounded-md bg-primary px-3 py-2 text-step-1 font-medium text-primary-foreground transition-opacity duration-[var(--duration-fast)] ease-[var(--ease-out)] disabled:opacity-40"
-        >
-          Apply to monitor
-        </button>
+        <div className="flex items-center gap-2">
+          <label className="flex items-center gap-2 text-step-1 text-muted-foreground">
+            Fit
+            <select
+              aria-label="Wallpaper fit mode"
+              disabled={!selectedMonitorId || busy}
+              value={selectedAssignment?.fit ?? 'fill'}
+              onChange={(event) => onFitChange(event.target.value as FitMode)}
+              className="rounded-md border border-border bg-background px-2 py-2 text-foreground disabled:opacity-40"
+            >
+              {FIT_MODES.map((mode) => (
+                <option key={mode} value={mode}>
+                  {mode}
+                </option>
+              ))}
+            </select>
+          </label>
+          <button
+            type="button"
+            disabled={!canApply}
+            onClick={onApply}
+            className="rounded-md bg-primary px-3 py-2 text-step-1 font-medium text-primary-foreground transition-opacity duration-[var(--duration-fast)] ease-[var(--ease-out)] disabled:opacity-40"
+          >
+            Apply to monitor
+          </button>
+        </div>
       </header>
 
       <div className="rounded-lg border border-border bg-card/50 px-4 py-3 text-step-1 text-muted-foreground">
@@ -110,6 +133,7 @@ export function MonitorPicker({
                 </div>
                 <p className="truncate text-[11px] text-muted-foreground">
                   {wallpaperLabel(assignment?.wallpaper)}
+                  {assignment ? ` · ${assignment.fit}` : ''}
                 </p>
               </button>
             )

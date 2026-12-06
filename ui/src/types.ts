@@ -1,12 +1,16 @@
 export type BundledSample = 'a' | 'b'
 
+export type FitMode = 'fill' | 'fit' | 'stretch' | 'tile' | 'center'
+
+export const FIT_MODES: FitMode[] = ['fill', 'fit', 'stretch', 'tile', 'center']
+
 export type WallpaperSource =
   | { kind: 'bundled'; sample: BundledSample }
   | { kind: 'path'; path: string }
 
 export type MonitorAssignment = {
   monitor_id: string
-  fit: string
+  fit: FitMode
   wallpaper: WallpaperSource
 }
 

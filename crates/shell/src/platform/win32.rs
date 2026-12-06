@@ -196,6 +196,10 @@ pub(super) fn take_display_changed() -> bool {
     DISPLAY_CHANGED.swap(false, Ordering::SeqCst)
 }
 
+pub(super) fn mark_display_changed() {
+    DISPLAY_CHANGED.store(true, Ordering::SeqCst)
+}
+
 fn create_layer() -> Result<HWND, String> {
     let module = unsafe { GetModuleHandleW(PCWSTR::null()) }
         .map_err(|error| format!("GetModuleHandleW failed: {error}"))?;
