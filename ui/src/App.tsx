@@ -5,7 +5,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { LibraryView } from '@/components/LibraryView'
 import { MonitorPicker } from '@/components/MonitorPicker'
 import { Sidebar } from '@/components/Sidebar'
-import type { AppState, Config, LibraryItem, Monitor, NavId } from '@/types'
+import type { AppState, Config, FitMode, LibraryItem, Monitor, NavId } from '@/types'
 
 export default function App() {
   const [nav, setNav] = useState<NavId>('library')
@@ -120,6 +120,26 @@ export default function App() {
     }
   }
 
+  async function onFitChange(fit: FitMode) {
+    if (!selectedMonitorId) {
+      return
+    }
+    setBusy(true)
+    setStatus(null)
+    try {
+      await invoke('set_monitor_fit', {
+        monitorId: selectedMonitorId,
+        fit,
+      })
+      await refreshState()
+      setStatus(`Fit mode set to ${fit}.`)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
   return (
     <div className="flex min-h-svh bg-background text-foreground">
       <Sidebar active={nav} onChange={setNav} />
@@ -146,6 +166,7 @@ export default function App() {
               busy={busy}
               onSelectMonitor={setSelectedMonitorId}
               onApply={() => void onApply()}
+              onFitChange={(fit) => void onFitChange(fit)}
             />
           )}
         </div>

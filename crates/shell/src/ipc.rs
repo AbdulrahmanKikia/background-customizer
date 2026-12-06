@@ -245,7 +245,10 @@ pub fn set_monitor_fit<R: Runtime>(
             .set_monitor_fit(&id, fit)
             .map_err(|error| error.to_string())?;
     }
-    persist_and_publish(&app, &store)
+    // Persist first so the desktop host reads the new fit, then re-present.
+    let config = persist_and_publish(&app, &store)?;
+    platform::reapply_monitor_wallpaper_on_main(&app, id.as_str().to_string())?;
+    Ok(config)
 }
 
 #[tauri::command]

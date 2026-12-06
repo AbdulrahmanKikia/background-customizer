@@ -5,15 +5,16 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use auto_launch::{AutoLaunch, AutoLaunchBuilder, WindowsEnableMode};
 use core_lib::{
-    diff_monitors, BundledSample, Config, Monitor, MonitorChange, MonitorId, MonitorSource,
+    diff_monitors, BundledSample, Config, FitMode, Monitor, MonitorChange, MonitorId, MonitorSource,
     WallpaperSource,
 };
-use decoder::{decode_bytes, decode_path, RgbaImage};
+use decoder::{decode_bytes, decode_path, ImageFit, RgbaImage};
 use renderer::{PresentCounter, StaticImageSurface};
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -28,6 +29,12 @@ mod win32;
 /// Bundled verification wallpapers. See `assets/README.md`.
 const SAMPLE_WALLPAPER_A_PNG: &[u8] = include_bytes!("../../../../assets/sample-wallpaper.png");
 const SAMPLE_WALLPAPER_B_PNG: &[u8] = include_bytes!("../../../../assets/sample-wallpaper-b.png");
+
+/// Cap how long IPC / hotplug may block waiting for the UI thread.
+const MAIN_THREAD_JOB_TIMEOUT: Duration = Duration::from_secs(20);
+
+#[cfg(windows)]
+static RESYNC_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 pub struct NativeTaskbar {
     hwnd: isize,
@@ -83,6 +90,7 @@ struct MonitorSlot {
     layer: DesktopSurface,
     gpu: StaticImageSurface,
     wallpaper: WallpaperSource,
+    fit: FitMode,
 }
 
 #[cfg(windows)]
@@ -117,15 +125,7 @@ impl WindowsDesktop {
     fn apply_layout(&mut self, monitors: &[Monitor]) -> Result<(), String> {
         self.sync_assignments(monitors)?;
         // Heal layers destroyed when Windows reshuffles the desktop shell.
-        let dead: Vec<String> = self
-            .slots
-            .iter()
-            .filter(|(_, slot)| !win32::layer_is_alive(slot.layer.hwnd))
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in dead {
-            self.remove_slot(&id)?;
-        }
+        self.heal_dead_slots()?;
         let changes = diff_monitors(&self.monitors, monitors);
         for change in changes {
             match change {
@@ -146,6 +146,25 @@ impl WindowsDesktop {
         self.monitors = monitors.to_vec();
         write_monitor_stats(&self.monitors, &self.slots);
         Ok(())
+    }
+
+    fn heal_dead_slots(&mut self) -> Result<(), String> {
+        let dead: Vec<String> = self
+            .slots
+            .iter()
+            .filter(|(_, slot)| !win32::layer_is_alive(slot.layer.hwnd))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in dead {
+            self.remove_slot(&id)?;
+        }
+        Ok(())
+    }
+
+    fn has_dead_slots(&self) -> bool {
+        self.slots
+            .values()
+            .any(|slot| !win32::layer_is_alive(slot.layer.hwnd))
     }
 
     fn sync_assignments(&mut self, monitors: &[Monitor]) -> Result<(), String> {
@@ -176,6 +195,22 @@ impl WindowsDesktop {
             .ok_or_else(|| format!("no wallpaper assignment for {}", monitor_id.as_str()))
     }
 
+    fn fit_for(&self, monitor_id: &MonitorId) -> Result<FitMode, String> {
+        let config = self
+            .config
+            .lock()
+            .map_err(|_| "config lock poisoned".to_string())?;
+        let profile = config
+            .active_profile_data()
+            .ok_or_else(|| "no active profile".to_string())?;
+        profile
+            .monitors()
+            .iter()
+            .find(|assignment| assignment.monitor_id() == monitor_id)
+            .map(|assignment| assignment.fit())
+            .ok_or_else(|| format!("no fit assignment for {}", monitor_id.as_str()))
+    }
+
     fn add_slot(&mut self, monitor: &Monitor) -> Result<(), String> {
         let native = win32::NativeMonitor {
             id: monitor.id().as_str().to_string(),
@@ -188,6 +223,7 @@ impl WindowsDesktop {
         };
         let layer = win32::attach_monitor_layer(&native)?;
         let wallpaper = self.wallpaper_for(monitor.id())?;
+        let fit = self.fit_for(monitor.id()).unwrap_or(FitMode::Fill);
         let image = resolve_image(&wallpaper, &self.samples)?;
         let mut gpu = StaticImageSurface::attach(
             layer.hwnd,
@@ -195,13 +231,14 @@ impl WindowsDesktop {
             layer.height,
             Arc::clone(&self.presents),
         )?;
-        gpu.present_static(&image)?;
+        gpu.present_static(&image, to_image_fit(fit))?;
         self.slots.insert(
             monitor.id().as_str().to_string(),
             MonitorSlot {
                 layer,
                 gpu,
                 wallpaper,
+                fit,
             },
         );
         Ok(())
@@ -219,6 +256,8 @@ impl WindowsDesktop {
         &mut self,
         monitor_id: &str,
         wallpaper: &WallpaperSource,
+        image: &RgbaImage,
+        fit: FitMode,
     ) -> Result<(), String> {
         if self
             .slots
@@ -227,12 +266,11 @@ impl WindowsDesktop {
         {
             self.recreate_slot(monitor_id)?;
         }
-        let image = resolve_image(wallpaper, &self.samples)?;
         let present_result = {
             let Some(slot) = self.slots.get_mut(monitor_id) else {
                 return Ok(());
             };
-            slot.gpu.present_static(&image)
+            slot.gpu.present_static(image, to_image_fit(fit))
         };
         if let Err(error) = present_result {
             // Surface lost after another app took the GPU / DWM reshuffled.
@@ -241,14 +279,22 @@ impl WindowsDesktop {
                 .slots
                 .get_mut(monitor_id)
                 .ok_or_else(|| format!("slot missing after recreate: {error}"))?;
-            let image = resolve_image(wallpaper, &self.samples)?;
-            slot.gpu.present_static(&image)?;
+            slot.gpu.present_static(image, to_image_fit(fit))?;
         }
         if let Some(slot) = self.slots.get_mut(monitor_id) {
             slot.wallpaper = wallpaper.clone();
+            slot.fit = fit;
         }
         write_monitor_stats(&self.monitors, &self.slots);
         Ok(())
+    }
+
+    fn reapply_monitor(&mut self, monitor_id: &str) -> Result<(), String> {
+        let id = MonitorId::new(monitor_id).map_err(|error| error.to_string())?;
+        let wallpaper = self.wallpaper_for(&id)?;
+        let fit = self.fit_for(&id).unwrap_or(FitMode::Fill);
+        let image = resolve_image(&wallpaper, &self.samples)?;
+        self.apply_wallpaper(monitor_id, &wallpaper, &image, fit)
     }
 
     fn recreate_slot(&mut self, monitor_id: &str) -> Result<(), String> {
@@ -301,6 +347,16 @@ impl MonitorSource for WindowsMonitorSource {
     }
 }
 
+fn to_image_fit(fit: FitMode) -> ImageFit {
+    match fit {
+        FitMode::Fill => ImageFit::Fill,
+        FitMode::Fit => ImageFit::Fit,
+        FitMode::Stretch => ImageFit::Stretch,
+        FitMode::Tile => ImageFit::Tile,
+        FitMode::Center => ImageFit::Center,
+    }
+}
+
 fn resolve_image(
     wallpaper: &WallpaperSource,
     samples: &[RgbaImage; 2],
@@ -313,6 +369,24 @@ fn resolve_image(
             sample: BundledSample::B,
         } => Ok(samples[1].clone()),
         WallpaperSource::Path { path } => decode_path(Path::new(path)),
+    }
+}
+
+/// Decode (or clone) a wallpaper image without holding the desktop GPU lock longer
+/// than needed. Path decodes happen here on the caller thread.
+#[cfg(windows)]
+fn prepare_wallpaper_image(wallpaper: &WallpaperSource) -> Result<RgbaImage, String> {
+    match wallpaper {
+        WallpaperSource::Path { path } => decode_path(Path::new(path)),
+        WallpaperSource::Bundled { .. } => {
+            let host = DESKTOP
+                .lock()
+                .map_err(|_| "desktop host lock poisoned".to_string())?;
+            let Some(desktop) = host.as_ref() else {
+                return Err("desktop host is not attached".to_string());
+            };
+            resolve_image(wallpaper, &desktop.samples)
+        }
     }
 }
 
@@ -335,13 +409,16 @@ pub fn apply_monitor_wallpaper(
 ) -> Result<(), String> {
     #[cfg(windows)]
     {
+        let image = prepare_wallpaper_image(wallpaper)?;
         let mut host = DESKTOP
             .lock()
             .map_err(|_| "desktop host lock poisoned".to_string())?;
         let Some(desktop) = host.as_mut() else {
             return Ok(());
         };
-        desktop.apply_wallpaper(monitor_id, wallpaper)
+        let id = MonitorId::new(monitor_id).map_err(|error| error.to_string())?;
+        let fit = desktop.fit_for(&id).unwrap_or(FitMode::Fill);
+        desktop.apply_wallpaper(monitor_id, wallpaper, &image, fit)
     }
     #[cfg(not(windows))]
     {
@@ -350,21 +427,103 @@ pub fn apply_monitor_wallpaper(
     }
 }
 
-/// Apply on the UI thread. Tauri commands and hotplug workers should use this
-/// so wgpu/HWND work does not race the event loop.
+/// Re-present the assigned wallpaper after a fit-mode change.
+pub fn reapply_monitor_wallpaper(monitor_id: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut host = DESKTOP
+            .lock()
+            .map_err(|_| "desktop host lock poisoned".to_string())?;
+        let Some(desktop) = host.as_mut() else {
+            return Ok(());
+        };
+        desktop.reapply_monitor(monitor_id)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = monitor_id;
+        Ok(())
+    }
+}
+
+fn wait_main_thread_result<T>(
+    rx: std::sync::mpsc::Receiver<T>,
+    label: &str,
+) -> Result<T, String> {
+    rx.recv_timeout(MAIN_THREAD_JOB_TIMEOUT)
+        .map_err(|error| match error {
+            std::sync::mpsc::RecvTimeoutError::Timeout => {
+                format!("{label} timed out waiting for the UI thread")
+            }
+            std::sync::mpsc::RecvTimeoutError::Disconnected => {
+                format!("{label} UI thread worker disconnected")
+            }
+        })
+}
+
+/// Apply on the UI thread. Decode happens on the caller thread first so large
+/// images do not stall tray / settings while holding the desktop lock.
 pub fn apply_monitor_wallpaper_on_main<R: Runtime>(
     app: &AppHandle<R>,
     monitor_id: String,
     wallpaper: WallpaperSource,
 ) -> Result<(), String> {
+    #[cfg(windows)]
+    let image = prepare_wallpaper_image(&wallpaper)?;
+    #[cfg(not(windows))]
+    let image = {
+        let _ = &wallpaper;
+        return Ok(());
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     app.run_on_main_thread(move || {
-        let result = apply_monitor_wallpaper(&monitor_id, &wallpaper);
+        let result = {
+            #[cfg(windows)]
+            {
+                let mut host = match DESKTOP.lock() {
+                    Ok(guard) => guard,
+                    Err(_) => {
+                        let _ = tx.send(Err("desktop host lock poisoned".to_string()));
+                        return;
+                    }
+                };
+                let Some(desktop) = host.as_mut() else {
+                    let _ = tx.send(Ok(()));
+                    return;
+                };
+                let id = match MonitorId::new(monitor_id.clone()) {
+                    Ok(id) => id,
+                    Err(error) => {
+                        let _ = tx.send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                let fit = desktop.fit_for(&id).unwrap_or(FitMode::Fill);
+                desktop.apply_wallpaper(&monitor_id, &wallpaper, &image, fit)
+            }
+            #[cfg(not(windows))]
+            {
+                Ok(())
+            }
+        };
         let _ = tx.send(result);
     })
     .map_err(|error| format!("queue wallpaper apply: {error}"))?;
-    rx.recv()
-        .map_err(|error| format!("wallpaper apply worker: {error}"))?
+    wait_main_thread_result(rx, "wallpaper apply")?
+}
+
+/// Re-present after fit changes, on the UI thread.
+pub fn reapply_monitor_wallpaper_on_main<R: Runtime>(
+    app: &AppHandle<R>,
+    monitor_id: String,
+) -> Result<(), String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    app.run_on_main_thread(move || {
+        let result = reapply_monitor_wallpaper(&monitor_id);
+        let _ = tx.send(result);
+    })
+    .map_err(|error| format!("queue wallpaper reapply: {error}"))?;
+    wait_main_thread_result(rx, "wallpaper reapply")?
 }
 
 pub fn attach_desktop<R: Runtime>(app: &AppHandle<R>) -> Result<(), ShellError> {
@@ -445,11 +604,25 @@ fn schedule_hotplug_resync<R: Runtime>(app: AppHandle<R>) {
     {
         std::thread::spawn(move || loop {
             std::thread::sleep(Duration::from_millis(750));
-            if !win32::take_display_changed() {
+            let display_changed = win32::take_display_changed();
+            let dead_layers = desktop_has_dead_layers();
+            if !display_changed && !dead_layers {
+                continue;
+            }
+            if RESYNC_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+                // Another resync is already on the UI thread; ask for another pass.
+                win32::mark_display_changed();
                 continue;
             }
             let path = std::env::temp_dir().join("background-customizer-hotplug.txt");
-            let _ = std::fs::write(&path, "resync_begin\n");
+            let reason = if display_changed && dead_layers {
+                "display+dead"
+            } else if display_changed {
+                "display"
+            } else {
+                "dead"
+            };
+            let _ = std::fs::write(&path, format!("resync_begin:{reason}\n"));
             // Rebuild wallpaper surfaces on the UI thread — creating/destroying
             // wgpu HWND surfaces from this worker crashes when Windows reshuffles
             // the desktop (fullscreen apps, show-desktop, shell refresh).
@@ -459,10 +632,12 @@ fn schedule_hotplug_resync<R: Runtime>(app: AppHandle<R>) {
                 let result = resync_desktop_layout();
                 let _ = tx.send(result);
             }) {
+                RESYNC_IN_FLIGHT.store(false, Ordering::SeqCst);
+                win32::mark_display_changed();
                 let _ = std::fs::write(&path, format!("queue_failed:{error}\n"));
                 continue;
             }
-            match rx.recv() {
+            match wait_main_thread_result(rx, "monitor resync") {
                 Ok(Ok(monitors)) => {
                     let _ = std::fs::write(&path, format!("resync_ok:{}\n", monitors.len()));
                     emit_monitors_changed(&app, &monitors);
@@ -470,17 +645,31 @@ fn schedule_hotplug_resync<R: Runtime>(app: AppHandle<R>) {
                 Ok(Err(error)) => {
                     let _ = std::fs::write(&path, format!("resync_err:{error}\n"));
                     eprintln!("monitor resync failed: {error}");
+                    win32::mark_display_changed();
                 }
                 Err(error) => {
-                    let _ = std::fs::write(&path, format!("resync_recv:{error}\n"));
+                    let _ = std::fs::write(&path, format!("resync_wait:{error}\n"));
+                    eprintln!("{error}");
+                    win32::mark_display_changed();
                 }
             }
+            RESYNC_IN_FLIGHT.store(false, Ordering::SeqCst);
         });
     }
     #[cfg(not(windows))]
     {
         let _ = app;
     }
+}
+
+#[cfg(windows)]
+fn desktop_has_dead_layers() -> bool {
+    let Ok(host) = DESKTOP.lock() else {
+        return false;
+    };
+    host.as_ref()
+        .map(WindowsDesktop::has_dead_slots)
+        .unwrap_or(false)
 }
 
 #[cfg(windows)]
@@ -557,16 +746,21 @@ fn write_monitor_stats(monitors: &[Monitor], slots: &HashMap<String, MonitorSlot
                     WallpaperSource::Path { .. } => "PATH".to_string(),
                 })
                 .unwrap_or_else(|| "?".to_string());
+            let fit = slots
+                .get(monitor.id().as_str())
+                .map(|slot| format!("{:?}", slot.fit))
+                .unwrap_or_else(|| "?".to_string());
             let _ = writeln!(
                 file,
-                "id={} primary={} {}x{} @{},{} sample={}",
+                "id={} primary={} {}x{} @{},{} sample={} fit={}",
                 monitor.id().as_str(),
                 monitor.primary(),
                 monitor.width_px(),
                 monitor.height_px(),
                 monitor.left_px(),
                 monitor.top_px(),
-                sample
+                sample,
+                fit
             );
         }
     }
@@ -586,7 +780,10 @@ fn omit_from_taskbar(hwnd: isize) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use core_lib::{diff_monitors, Monitor, MonitorChange, MonitorId};
+    use core_lib::{diff_monitors, FitMode, Monitor, MonitorChange, MonitorId};
+
+    use super::to_image_fit;
+    use decoder::ImageFit;
 
     #[test]
     fn hotplug_diff_is_available_to_the_shell() {
@@ -616,5 +813,14 @@ mod tests {
         assert!(changes
             .iter()
             .any(|change| matches!(change, MonitorChange::Added(_))));
+    }
+
+    #[test]
+    fn fit_mode_maps_onto_decoder_image_fit() {
+        assert_eq!(to_image_fit(FitMode::Fill), ImageFit::Fill);
+        assert_eq!(to_image_fit(FitMode::Fit), ImageFit::Fit);
+        assert_eq!(to_image_fit(FitMode::Stretch), ImageFit::Stretch);
+        assert_eq!(to_image_fit(FitMode::Tile), ImageFit::Tile);
+        assert_eq!(to_image_fit(FitMode::Center), ImageFit::Center);
     }
 }
